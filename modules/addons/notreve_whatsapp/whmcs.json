@@ -1,0 +1,14 @@
+{
+    "modules": {
+        "addons": ["notreve_whatsapp"]
+    },
+    "name": "Notreve WhatsApp",
+    "description": "Notificações automáticas via WhatsApp para os seus clientes. Suporta múltiplas instâncias, balanceamento de carga, fila assíncrona, templates editáveis, envio de PDF de faturas, logs detalhados e notificações por cron (faturas em atraso, domínios expirando, aniversários e mais).",
+    "version": "1.0.0",
+    "author": "Notreve Tecnologia",
+    "homepage": "https://whatsapp.notreve.com.br",
+    "support_link": "https://whatsapp.notreve.com.br",
+    "logo": "logo.png",
+    "category": "notifications",
+    "tags": ["whatsapp", "notificacoes", "mensagens", "automacao", "whmcs"]
+}

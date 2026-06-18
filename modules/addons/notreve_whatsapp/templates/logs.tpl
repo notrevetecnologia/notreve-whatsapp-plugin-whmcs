@@ -1,0 +1,1 @@
+{* Logs template placeholder *}
