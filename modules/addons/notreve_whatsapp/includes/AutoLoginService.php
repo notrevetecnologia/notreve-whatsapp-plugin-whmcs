@@ -99,7 +99,7 @@ class AutoLoginService
     /**
      * Intercepta a requisição do cliente na área do cliente.
      * Se o token for válido, gera SSO do WHMCS e redireciona o cliente para dentro.
-     * Chamado pelo hook ClientAreaPage.
+     * Chamado pelo hook ClientAreaPage e pelo router público do módulo.
      */
     public static function handleRequest(string $token): void
     {
@@ -114,40 +114,129 @@ class AutoLoginService
             ->first();
 
         if (!$record) {
-            // Token inválido ou expirado — redireciona para login normal
-            header('Location: ' . rtrim(self::getSystemUrl(), '/') . '/index.php?m=notreve_whatsapp&nw_status=autologin_expired');
+            self::redirect(self::buildModuleUrl('autologin_expired'));
             exit;
         }
+
+        $clientId = (int) $record->client_id;
 
         // Marca como usado antes de processar (evita race condition)
         Capsule::table('mod_notreve_whatsapp_autologin_tokens')
             ->where('id', $record->id)
             ->update(['used' => 1, 'used_at' => date('Y-m-d H:i:s')]);
 
-        // Cria SSO token do WHMCS (disponível desde WHMCS 7.7)
+        LogService::debug('AutoLogin: token validado para cliente ' . $clientId . '. Tentando autenticar...');
+
+        // Estratégia 1: CreateSsoToken (WHMCS 7.7+)
         if (function_exists('localAPI')) {
-            $ssoResult = localAPI('CreateSsoToken', [
-                'client_id'   => (int) $record->client_id,
-                'destination' => 'clientarea:dashboard',
-            ]);
+            try {
+                $ssoResult = localAPI('CreateSsoToken', [
+                    'client_id'   => $clientId,
+                    'destination' => 'clientarea',
+                ]);
 
-            if (($ssoResult['result'] ?? '') === 'success' && !empty($ssoResult['redirect_url'])) {
-                LogService::debug('AutoLogin SSO gerado para cliente ' . $record->client_id);
-                header('Location: ' . $ssoResult['redirect_url']);
-                exit;
-            }
+                $ssoSuccess = ($ssoResult['result'] ?? '') === 'success' && !empty($ssoResult['redirect_url']);
 
-            if (!empty($ssoResult['message'])) {
-                LogService::debug('AutoLogin CreateSsoToken erro para cliente ' . $record->client_id . ': ' . $ssoResult['message']);
-            } else {
-                LogService::debug('AutoLogin CreateSsoToken resposta inesperada para cliente ' . $record->client_id . ': ' . json_encode($ssoResult));
+                if ($ssoSuccess) {
+                    LogService::debug('AutoLogin SSO gerado para cliente ' . $clientId);
+                    self::redirect($ssoResult['redirect_url']);
+                    return;
+                }
+
+                if (!empty($ssoResult['message'])) {
+                    LogService::debug('AutoLogin CreateSsoToken erro para cliente ' . $clientId . ': ' . $ssoResult['message']);
+                } else {
+                    LogService::debug('AutoLogin CreateSsoToken resposta inesperada para cliente ' . $clientId . ': ' . json_encode($ssoResult));
+                }
+            } catch (\Throwable $e) {
+                LogService::debug('AutoLogin CreateSsoToken exception para cliente ' . $clientId . ': ' . $e->getMessage());
             }
+        } else {
+            LogService::debug('AutoLogin: localAPI() nao disponivel para cliente ' . $clientId);
         }
 
-        // Fallback: redireciona para login com mensagem
-        LogService::debug('AutoLogin: CreateSsoToken não disponível ou falhou para cliente ' . $record->client_id);
-        header('Location: ' . rtrim(self::getSystemUrl(), '/') . '/index.php?m=notreve_whatsapp&nw_status=autologin_error');
+        // Estratégia 2: Login direto via sessao (fallback cross-version)
+        if (self::loginClientDirectly($clientId)) {
+            LogService::debug('AutoLogin: login direto via sessao bem-sucedido para cliente ' . $clientId);
+            self::redirect(self::getSystemUrl() . '/clientarea.php');
+            return;
+        }
+
+        // Estratégia 3: falha total — mostra erro amigavel
+        LogService::debug('AutoLogin: todos os metodos de autenticacao falharam para cliente ' . $clientId);
+        self::redirect(self::buildModuleUrl('autologin_error'));
         exit;
+    }
+
+    /**
+     * Login direto definindo a sessao do WHMCS (fallback quando CreateSsoToken falha).
+     *
+     * @return bool true se conseguiu definir a sessao
+     */
+    private static function loginClientDirectly(int $clientId): bool
+    {
+        $client = Capsule::table('tblclients')
+            ->where('id', $clientId)
+            ->whereIn('status', ['Active', 'Inactive'])
+            ->first(['id', 'firstname', 'lastname', 'email', 'password']);
+
+        if (!$client) {
+            LogService::debug('AutoLogin: cliente ' . $clientId . ' nao encontrado ou inativo no WHMCS');
+            return false;
+        }
+
+        try {
+            // WHMCS 8.x: usar a classe Session se disponivel
+            if (class_exists('\WHMCS\Session')) {
+                \WHMCS\Session::set('uid', $clientId);
+                \WHMCS\Session::set('cid', $clientId);
+                return true;
+            }
+        } catch (\Throwable $e) {
+            LogService::debug('AutoLogin: WHMCS\\Session::set() falhou para cliente ' . $clientId . ': ' . $e->getMessage());
+        }
+
+        try {
+            // WHMCS 7.x: acesso direto a sessao
+            if (session_status() === PHP_SESSION_NONE) {
+                @session_start();
+            }
+            $_SESSION['uid'] = $clientId;
+            $_SESSION['cid'] = $clientId;
+            return true;
+        } catch (\Throwable $e) {
+            LogService::debug('AutoLogin: sessao direta falhou para cliente ' . $clientId . ': ' . $e->getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Redireciona o cliente de forma segura.
+     */
+    private static function redirect(string $url): void
+    {
+        $url = trim($url);
+        if ($url === '') {
+            return;
+        }
+
+        // Suprimir saida anterior para garantir que o redirect funcione
+        while (ob_get_level() > 0) {
+            @ob_end_clean();
+        }
+
+        if (!headers_sent()) {
+            header('Location: ' . $url);
+        }
+        exit;
+    }
+
+    /**
+     * Monta URL do modulo com status.
+     */
+    private static function buildModuleUrl(string $status): string
+    {
+        return rtrim(self::getSystemUrl(), '/') . '/index.php?m=notreve_whatsapp&nw_status=' . urlencode($status);
     }
 
     /**
